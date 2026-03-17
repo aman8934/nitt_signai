@@ -114,10 +114,9 @@ def main():
 
     # Per-class report (only if classes are few enough to be readable)
     if num_classes <= 50:
-        target_names = [idx_to_gloss[i] for i in range(num_classes)]
         print(classification_report(
             targets.numpy(), preds.numpy(),
-            target_names=target_names, zero_division=0
+            zero_division=0
         ))
 
     # Confusion matrix

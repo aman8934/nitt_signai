@@ -1,87 +1,104 @@
-# preprocess.py — Data preprocessing pipeline
-#
-# What this script does:
-#   1. Reads WLASL_v0.3.json to get the list of glosses (words) and video metadata.
-#   2. Filters to the top-N classes defined in config.NUM_CLASSES.
-#   3. For each video, opens the .mp4, uniformly samples SEQUENCE_LENGTH frames,
-#      runs MediaPipe to extract keypoints, and saves a (30, 258) .npy file.
-#   4. Writes a label_map.json  →  { "hello": 0, "thanks": 1, ... }
-#
-# Run from project root:
-#   python preprocess.py
-#
-# Expected folder layout before running:
-#   data/
-#     WLASL_v0.3.json
-#     raw/
-#       <video_id>.mp4   ← the WLASL mp4 files
-#
-# Output:
-#   data/keypoints/
-#     train/<gloss>/<video_id>.npy
-#     val/<gloss>/<video_id>.npy
-#     test/<gloss>/<video_id>.npy
-#   label_map.json
+# preprocess.py — Final version
+# Key fix: uses action[1]=start_frame and action[2]=end_frame
+# to extract ONLY the frames where the sign actually occurs.
 
 import os
 import json
+import shutil
 import cv2
 import numpy as np
 import mediapipe as mp
 from tqdm import tqdm
+from collections import defaultdict
 
 from config import (
-    JSON_PATH, RAW_VIDEO_DIR, KEYPOINTS_DIR,
-    LABEL_MAP_PATH, NUM_CLASSES, MAX_VIDEOS_PER_CLASS,
-    SEQUENCE_LENGTH, NUM_FEATURES,
+    RAW_VIDEO_DIR, KEYPOINTS_DIR, LABEL_MAP_PATH,
+    SEQUENCE_LENGTH, NUM_FEATURES, NUM_CLASSES,
     MEDIAPIPE_DETECTION_CONFIDENCE, MEDIAPIPE_TRACKING_CONFIDENCE,
 )
 from keypoints import extract_keypoints
 
 mp_holistic = mp.solutions.holistic
 
+CLASS_LIST_PATH = os.path.join("data", "wlasl_class_list.txt")
+MISSING_PATH    = os.path.join("data", "missing.txt")
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Helpers
-# ─────────────────────────────────────────────────────────────────────────────
 
-def sample_frames(cap: cv2.VideoCapture, n: int) -> list:
+def load_class_list() -> dict:
+    """Returns {class_idx: gloss} from wlasl_class_list.txt"""
+    idx_to_gloss = {}
+    with open(CLASS_LIST_PATH) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split('\t')
+            if len(parts) == 2:
+                idx_to_gloss[int(parts[0])] = parts[1].strip()
+    return idx_to_gloss
+
+
+def load_missing() -> set:
+    """Returns set of video IDs that are known missing."""
+    with open(MISSING_PATH) as f:
+        return {l.strip() for l in f if l.strip()}
+
+
+def get_nslt_path(num_classes: int) -> str:
+    """Pick the correct nslt JSON based on NUM_CLASSES."""
+    if num_classes <= 100:
+        return "data/nslt_100.json"
+    elif num_classes <= 300:
+        return "data/nslt_300.json"
+    elif num_classes <= 1000:
+        return "data/nslt_1000.json"
+    else:
+        return "data/nslt_2000.json"
+
+
+def sample_frames_in_range(cap, start_frame: int, end_frame: int, n: int) -> list:
     """
-    Reads `n` frames uniformly distributed across the full video duration.
-    Returns a list of BGR numpy arrays.
+    Uniformly samples n frames from [start_frame, end_frame] — the actual
+    sign segment, not the entire video. This is the key improvement over
+    the previous version which sampled the whole video blindly.
+
+    If start_frame=-1 or end_frame=-1 (meaning unknown), falls back to
+    sampling the full video.
     """
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    if total_frames <= 0:
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    if total <= 0:
         return []
 
-    indices = np.linspace(0, total_frames - 1, n, dtype=int)
+    # Use full video if timing info is missing
+    if start_frame <= 0 or end_frame <= 0 or end_frame <= start_frame:
+        s, e = 0, total - 1
+    else:
+        s = max(0, start_frame - 1)        # convert 1-indexed to 0-indexed
+        e = min(total - 1, end_frame - 1)
+
+    indices = np.linspace(s, e, n, dtype=int)
     frames = []
     for idx in indices:
         cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
         ret, frame = cap.read()
-        if ret:
-            frames.append(frame)
-        else:
-            # Append a blank frame on read failure (keeps array length fixed)
-            frames.append(np.zeros((480, 640, 3), dtype=np.uint8))
+        frames.append(frame if ret else np.zeros((480, 640, 3), dtype=np.uint8))
     return frames
 
 
-def extract_sequence_from_video(video_path: str, holistic) -> np.ndarray | None:
+def extract_sequence(video_path: str, holistic,
+                     start_frame: int, end_frame: int):
     """
-    Opens a video, samples SEQUENCE_LENGTH frames, extracts MediaPipe keypoints,
-    and returns a numpy array of shape (SEQUENCE_LENGTH, NUM_FEATURES).
-
-    Returns None if the video cannot be opened.
+    Opens a video, samples SEQUENCE_LENGTH frames from the sign segment
+    [start_frame, end_frame], runs MediaPipe, and returns (SEQUENCE_LENGTH, NUM_FEATURES).
     """
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         return None
 
-    frames = sample_frames(cap, SEQUENCE_LENGTH)
+    frames = sample_frames_in_range(cap, start_frame, end_frame, SEQUENCE_LENGTH)
     cap.release()
 
-    if len(frames) == 0:
+    if not frames:
         return None
 
     sequence = []
@@ -89,44 +106,67 @@ def extract_sequence_from_video(video_path: str, holistic) -> np.ndarray | None:
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         rgb.flags.writeable = False
         results = holistic.process(rgb)
-        kp = extract_keypoints(results)
-        sequence.append(kp)
+        sequence.append(extract_keypoints(results))
 
-    # Pad with zeros if fewer frames were actually read
     while len(sequence) < SEQUENCE_LENGTH:
         sequence.append(np.zeros(NUM_FEATURES, dtype=np.float32))
 
-    return np.array(sequence, dtype=np.float32)   # (30, 258)
+    return np.array(sequence, dtype=np.float32)  # (SEQUENCE_LENGTH, NUM_FEATURES)
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Main
-# ─────────────────────────────────────────────────────────────────────────────
 
 def main():
-    # ── Load JSON ─────────────────────────────────────────────────────────────
-    print(f"[INFO] Loading {JSON_PATH} …")
-    with open(JSON_PATH, "r") as f:
-        wlasl_data = json.load(f)   # list of dicts: [{"gloss": ..., "instances": [...]}, ...]
+    # ── Load official class list ──────────────────────────────────────────────
+    full_idx_to_gloss = load_class_list()
+    print(f"[INFO] {len(full_idx_to_gloss)} classes in wlasl_class_list.txt")
 
-    # Sort by gloss name and take top-N classes
-    wlasl_data = sorted(wlasl_data, key=lambda x: x["gloss"])[:NUM_CLASSES]
-    glosses = [entry["gloss"] for entry in wlasl_data]
+    # ── Load missing video IDs ────────────────────────────────────────────────
+    missing_set = load_missing()
+    print(f"[INFO] {len(missing_set)} known missing videos (will skip instantly)")
 
-    # ── Build label map  gloss → int ─────────────────────────────────────────
-    label_map = {gloss: idx for idx, gloss in enumerate(glosses)}
+    # ── Load correct nslt JSON ────────────────────────────────────────────────
+    nslt_file = get_nslt_path(NUM_CLASSES)
+    print(f"[INFO] Using {nslt_file}")
+    with open(nslt_file) as f:
+        nslt = json.load(f)
+
+    # ── Count available videos per class ─────────────────────────────────────
+    class_available = defaultdict(int)
+    for vid_id, info in nslt.items():
+        if vid_id in missing_set:
+            continue
+        if not os.path.exists(os.path.join(RAW_VIDEO_DIR, f"{vid_id}.mp4")):
+            continue
+        class_idx = info["action"][0]
+        class_available[class_idx] += 1
+
+    # ── Select top-N classes by available video count ─────────────────────────
+    top_classes    = sorted(class_available.items(), key=lambda x: x[1], reverse=True)[:NUM_CLASSES]
+    selected_indices = {idx for idx, _ in top_classes}
+
+    print(f"\n[INFO] Top {NUM_CLASSES} classes selected:")
+    for idx, count in top_classes[:10]:
+        print(f"       [{idx:>4}] {full_idx_to_gloss.get(idx,'?'):<20} {count} videos")
+    if NUM_CLASSES > 10:
+        print(f"       ... and {NUM_CLASSES - 10} more")
+
+    # ── Build label map ───────────────────────────────────────────────────────
+    sorted_selected  = sorted(selected_indices)
+    label_map        = {full_idx_to_gloss[idx]: i for i, idx in enumerate(sorted_selected)}
+    orig_idx_to_new  = {idx: i for i, idx in enumerate(sorted_selected)}
+
     with open(LABEL_MAP_PATH, "w") as f:
         json.dump(label_map, f, indent=2)
-    print(f"[INFO] Label map saved → {LABEL_MAP_PATH}")
-    print(f"[INFO] Classes: {glosses[:5]} … ({len(glosses)} total)")
+    print(f"\n[INFO] Label map saved → {LABEL_MAP_PATH}  ({len(label_map)} classes)")
 
-    # ── Create output directories ──────────────────────────────────────────────
+    # ── Recreate keypoints directory ──────────────────────────────────────────
+    if os.path.exists(KEYPOINTS_DIR):
+        shutil.rmtree(KEYPOINTS_DIR)
     for split in ("train", "val", "test"):
-        for gloss in glosses:
+        for gloss in label_map:
             os.makedirs(os.path.join(KEYPOINTS_DIR, split, gloss), exist_ok=True)
 
     # ── Process videos ────────────────────────────────────────────────────────
-    total_saved = {"train": 0, "val": 0, "test": 0}
+    total_saved   = {"train": 0, "val": 0, "test": 0}
     total_skipped = 0
 
     with mp_holistic.Holistic(
@@ -135,39 +175,45 @@ def main():
         min_tracking_confidence=MEDIAPIPE_TRACKING_CONFIDENCE,
     ) as holistic:
 
-        for entry in tqdm(wlasl_data, desc="Glosses"):
-            gloss = entry["gloss"]
-            instances = entry["instances"]
+        for vid_id, info in tqdm(nslt.items(), desc="Extracting keypoints"):
 
-            # Optionally cap the number of videos per class
-            if MAX_VIDEOS_PER_CLASS:
-                instances = instances[:MAX_VIDEOS_PER_CLASS]
+            # Skip known missing
+            if vid_id in missing_set:
+                continue
 
-            for inst in instances:
-                video_id  = str(inst["video_id"])
-                split     = inst.get("split", "train")   # "train" | "val" | "test"
-                video_path = os.path.join(RAW_VIDEO_DIR, f"{video_id}.mp4")
+            action    = info["action"]
+            class_idx = action[0]
+            start_f   = action[1]   # start frame of the sign
+            end_f     = action[2]   # end frame of the sign
 
-                if not os.path.exists(video_path):
-                    total_skipped += 1
-                    continue
+            # Skip classes not selected
+            if class_idx not in selected_indices:
+                continue
 
-                sequence = extract_sequence_from_video(video_path, holistic)
-                if sequence is None:
-                    total_skipped += 1
-                    continue
+            split      = info["subset"]
+            gloss      = full_idx_to_gloss[class_idx]
+            video_path = os.path.join(RAW_VIDEO_DIR, f"{vid_id}.mp4")
 
-                save_path = os.path.join(KEYPOINTS_DIR, split, gloss, f"{video_id}.npy")
-                np.save(save_path, sequence)
-                total_saved[split] += 1
+            if not os.path.exists(video_path):
+                total_skipped += 1
+                continue
+
+            # ── KEY FIX: pass start/end frame to only extract the sign ────────
+            sequence = extract_sequence(video_path, holistic, start_f, end_f)
+            if sequence is None:
+                total_skipped += 1
+                continue
+
+            save_path = os.path.join(KEYPOINTS_DIR, split, gloss, f"{vid_id}.npy")
+            np.save(save_path, sequence)
+            total_saved[split] += 1
 
     # ── Summary ───────────────────────────────────────────────────────────────
-    print("\n[DONE] Preprocessing complete!")
-    print(f"  Train samples : {total_saved['train']}")
-    print(f"  Val   samples : {total_saved['val']}")
-    print(f"  Test  samples : {total_saved['test']}")
-    print(f"  Skipped (missing/unreadable videos): {total_skipped}")
-    print(f"  Keypoints saved to: {KEYPOINTS_DIR}")
+    print(f"\n[DONE] Preprocessing complete!")
+    print(f"  Train : {total_saved['train']}")
+    print(f"  Val   : {total_saved['val']}")
+    print(f"  Test  : {total_saved['test']}")
+    print(f"  Skipped (unreadable): {total_skipped}")
 
 
 if __name__ == "__main__":

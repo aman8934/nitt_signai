@@ -26,7 +26,7 @@ class WLASLDataset(Dataset):
         assert split in ("train", "val", "test"), "split must be train | val | test"
         self.split   = split
         self.augment = augment and (split == "train")
-
+        
         # Load label map
         with open(LABEL_MAP_PATH, "r") as f:
             self.label_map = json.load(f)    # {"hello": 0, "thanks": 1, ...}
@@ -125,7 +125,7 @@ class WLASLDataset(Dataset):
 # DataLoader factory
 # ─────────────────────────────────────────────────────────────────────────────
 
-def get_dataloaders(batch_size: int = 16, num_workers: int = 0):
+def get_dataloaders(batch_size: int = 16, num_workers: int = 4):
     """
     Convenience function: returns (train_loader, val_loader, test_loader).
 

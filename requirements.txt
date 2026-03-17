@@ -1,6 +1,5 @@
 # requirements.txt — WLASL Sign Language Pipeline
 # Install with: pip install -r requirements.txt
-uv
 # Core ML
 torch>=2.0.0
 torchvision>=0.15.0

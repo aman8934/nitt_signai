@@ -9,7 +9,6 @@
 #
 # Run:
 #   python train.py
-
 import os
 import json
 import time
@@ -17,6 +16,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 import numpy as np
+from torch.cuda.amp import GradScaler, autocast   # ← add this
 
 from model   import SignLanguageLSTM, count_parameters
 from dataset import get_dataloaders
@@ -24,7 +24,6 @@ from config  import (
     NUM_CLASSES, BATCH_SIZE, EPOCHS, LEARNING_RATE,
     MODEL_SAVE_PATH, LABEL_MAP_PATH,
 )
-
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Device
@@ -38,21 +37,23 @@ print(f"[INFO] Using device: {DEVICE}")
 # Training helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
-def train_one_epoch(model, loader, optimizer, criterion):
+def train_one_epoch(model, loader, optimizer, criterion, scaler):
     model.train()
     total_loss, correct, total = 0.0, 0, 0
 
     for X, y in loader:
         X, y = X.to(DEVICE), y.to(DEVICE)
-
         optimizer.zero_grad()
-        logits = model(X)
-        loss   = criterion(logits, y)
-        loss.backward()
 
-        # Gradient clipping prevents exploding gradients in LSTMs
+        with autocast():                    # ← runs in float16 on GPU
+            logits = model(X)
+            loss   = criterion(logits, y)
+
+        scaler.scale(loss).backward()       # ← scaled gradients
+        scaler.unscale_(optimizer)
         nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-        optimizer.step()
+        scaler.step(optimizer)
+        scaler.update()
 
         total_loss += loss.item() * X.size(0)
         preds       = logits.argmax(dim=1)
@@ -60,7 +61,6 @@ def train_one_epoch(model, loader, optimizer, criterion):
         total      += X.size(0)
 
     return total_loss / total, correct / total
-
 
 @torch.no_grad()
 def evaluate(model, loader, criterion):
@@ -101,13 +101,14 @@ def main():
     # ── Loss, Optimizer, Scheduler ────────────────────────────────────────────
     criterion = nn.CrossEntropyLoss(label_smoothing=0.1)  # label smoothing helps generalisation
     optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE, weight_decay=1e-4)
+    scaler = GradScaler() 
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="min", factor=0.5, patience=5, verbose=True
     )
 
     # ── Training state ────────────────────────────────────────────────────────
     best_val_loss   = float("inf")
-    early_stop_patience = 10
+    early_stop_patience = 20
     epochs_no_improve   = 0
     history = {"train_loss": [], "train_acc": [], "val_loss": [], "val_acc": []}
 
@@ -118,7 +119,7 @@ def main():
     for epoch in range(1, EPOCHS + 1):
         t0 = time.time()
 
-        train_loss, train_acc = train_one_epoch(model, train_loader, optimizer, criterion)
+        train_loss, train_acc = train_one_epoch(model, train_loader, optimizer, criterion, scaler)
         val_loss,   val_acc   = evaluate(model, val_loader, criterion)
         scheduler.step(val_loss)
 
