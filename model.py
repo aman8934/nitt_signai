@@ -43,19 +43,19 @@ class SignLanguageLSTM(nn.Module):
 
         # ── LSTM layers ───────────────────────────────────────────────────────
         # bidirectional=True → output is 2× hidden_size
-        self.lstm1 = nn.LSTM(
+        self.lstm1 = nn.GRU(
             input_size=input_size,
             hidden_size=LSTM_HIDDEN_1,
             batch_first=True,
             bidirectional=True,
         )
-        self.lstm2 = nn.LSTM(
+        self.lstm2 = nn.GRU(
             input_size=LSTM_HIDDEN_1 * 2,    # ×2 because bidirectional
             hidden_size=LSTM_HIDDEN_2,
             batch_first=True,
             bidirectional=True,
         )
-        self.lstm3 = nn.LSTM(
+        self.lstm3 = nn.GRU(
             input_size=LSTM_HIDDEN_2 * 2,
             hidden_size=LSTM_HIDDEN_3,
             batch_first=True,

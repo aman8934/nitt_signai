@@ -5,7 +5,8 @@
 #
 # Run:
 #   python evaluate.py
-
+import warnings
+warnings.filterwarnings("ignore", category=UserWarning)
 import json
 import torch
 import numpy as np

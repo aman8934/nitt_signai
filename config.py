@@ -16,7 +16,7 @@ LABEL_MAP_PATH  = os.path.join(BASE_DIR, "label_map.json")
 # Choose dataset subset: 100, 300, 1000, or 2000
 # For CPU / VSCode local testing → use 100
 # For Colab training            → use 300 or 1000
-NUM_CLASSES         = 20         # WLASL100
+NUM_CLASSES         = 100         # WLASL100
 MAX_VIDEOS_PER_CLASS = None         # Cap videos per class (set None to use all)
 SEQUENCE_LENGTH     = 20         # frames per sample
 NUM_FEATURES        = 258         # 33*4 (pose) + 21*3 (left hand) + 21*3 (right hand)
